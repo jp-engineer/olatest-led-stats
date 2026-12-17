@@ -33,6 +33,7 @@ RUN pip install --no-cache-dir --upgrade pip setuptools wheel && \
       pillow \
       RPi.GPIO \
       lgpio \
+      "gpiod>=2.2.2,<3" \
       psutil \
       docker
 
