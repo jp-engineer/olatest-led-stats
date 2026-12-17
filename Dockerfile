@@ -39,7 +39,7 @@ RUN pip install --no-cache-dir --upgrade pip setuptools wheel && \
 
 WORKDIR /opt/stats
 
-COPY container.py .
+COPY container.py PixelOperator.ttf ./
 
 ENV PYTHONUNBUFFERED=1
 

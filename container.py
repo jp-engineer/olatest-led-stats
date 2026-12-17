@@ -162,7 +162,7 @@ def find_alerts(snap, cfg):
     if snap["throttled"]:
         alerts.extend(alert for bit, alert in THROTTLE_FLAGS if snap["throttled"] & bit)
     if snap["temp"] is not None and snap["temp"] >= cfg.temp_warn:
-        alerts.append(("High temperature", f"{snap['temp']:.0f}C"))
+        alerts.append(("High temp", f"{snap['temp']:.0f}C"))
     if snap["disk"] is not None and snap["disk"] >= cfg.disk_warn:
         alerts.append(("Disk filling up", f"{snap['disk']:.0f}% used"))
     if snap["ram"] >= cfg.ram_warn:
@@ -234,7 +234,11 @@ def next_frame(now, snap, alerts, cfg):
 # Drawing
 # --------------------------------------------------------------------------
 
-FONT = ImageFont.load_default()
+# Pixel Operator is a bitmap-style font drawn for a 16px grid, so at size 16
+# every stroke lands on whole pixels and two lines fill the 32px display.
+FONT = ImageFont.truetype(
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "PixelOperator.ttf"), 16
+)
 
 
 def fit(draw, text, max_width):

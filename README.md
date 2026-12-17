@@ -67,3 +67,7 @@ Renders one pass of the screens to PNG files, using this machine's stats:
 pip install pillow psutil
 python container.py --preview frames
 ```
+
+## Font
+
+Text is drawn in [Pixel Operator](https://notabug.org/HarvettFox96/ttf-pixeloperator) by Jayvee Enaguas (CC0), the same font the original [OLED_Stats](https://github.com/lareeth/OLED_Stats) scripts use.
