@@ -1,0 +1,21 @@
+services:
+  oled:
+    # Build locally, or replace with the published image once the workflow has run:
+    # image: ghcr.io/<owner>/<repo>:latest
+    build: .
+    container_name: OLED_Stats
+    restart: unless-stopped
+    # Host networking so the display shows the Pi's own hostname and IP.
+    network_mode: host
+    # Privileged gives access to the I2C bus; passing only /dev/i2c-1 did not
+    # work on these Pis.
+    privileged: true
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    environment:
+      - OLED_ROTATION=2
+      # - OLED_SCREEN_SECONDS=8
+      # - OLED_SCREENS=host,docker,system,uptime
+      # - OLED_TEMP_WARN=75
+      # - OLED_DISK_WARN=85
+      # - OLED_RAM_WARN=90
