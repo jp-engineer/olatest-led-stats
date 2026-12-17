@@ -45,9 +45,20 @@ change screen at the same moment, including while one of them is showing alerts.
 | `OLED_RAM_WARN`       | `90`                 | Alert at this RAM usage (%)                |
 | `OLED_DISK_PATH`      | `/`                  | Path whose filesystem is measured          |
 | `OLED_I2C_ADDR`       | `0x3C`               | I2C address of the display                 |
+| `OLED_DODGE_BURN_IN`  | `1`                  | `0` turns off burn-in dodging (see below)  |
 
 Inside the container `/` sits on the filesystem that holds Docker's data, which
 on a default Pi install is the root filesystem.
+
+## Burn-in dodging
+
+These panels spent months showing `IP: <address>` and `Container: <count>` in
+the same place, which wore those pixels out: they are dimmer now, so text
+drawn across them looks like it has pixels missing. Each line is therefore
+moved sideways, and a few pixels up or down, to wherever it crosses the fewest
+worn pixels. That is why lines do not all start at the left edge. Inverted
+alert screens are left alone. Set `OLED_DODGE_BURN_IN=0` on a panel that never
+ran the old display.
 
 ## Run
 

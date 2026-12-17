@@ -12,6 +12,7 @@ Configuration is by environment variable; see README.md.
 """
 
 import argparse
+import functools
 import glob
 import os
 import signal
@@ -24,6 +25,8 @@ from PIL import Image, ImageDraw, ImageFont
 
 WIDTH, HEIGHT = 128, 32
 LINE_Y = (0, 16)
+# How far each line may move up or down to dodge worn pixels (see place()).
+LINE_SHIFTS = (range(-4, 4), range(-3, 2))
 
 # Bits of the Raspberry Pi firmware "throttled" value that describe right now
 # (the upper bits only say that it happened at some point since boot).
@@ -53,6 +56,7 @@ class Config:
         self.disk_warn = float(env.get("OLED_DISK_WARN", "85"))
         self.ram_warn = float(env.get("OLED_RAM_WARN", "90"))
         self.disk_path = env.get("OLED_DISK_PATH", "/")
+        self.dodge_burn_in = env.get("OLED_DODGE_BURN_IN", "1") != "0"
 
         unknown = [name for name in self.screens if name not in SCREENS]
         if unknown or not self.screens:
@@ -248,12 +252,77 @@ def fit(draw, text, max_width):
     return text
 
 
-def render(lines, inverted=False):
-    background, ink = (255, 0) if inverted else (0, 255)
+def ink(text, x, y):
+    """Set of (x, y) pixels lit by drawing `text` at that position."""
+    image = Image.new("1", (WIDTH, HEIGHT), 0)
+    ImageDraw.Draw(image).text((x, y), text, font=FONT, fill=255)
+    pixels = image.load()
+    left, top, right, bottom = image.getbbox() or (0, 0, 0, 0)
+    return {(px, py) for px in range(left, right) for py in range(top, bottom) if pixels[px, py]}
+
+
+@functools.lru_cache(maxsize=8)
+def worn_pixels(ip):
+    """Pixels the earlier version of this display kept lit, and so wore out.
+
+    It showed "IP: <address>" and "Container: <count>" in Pillow's default
+    font, in the same place, for months. Those pixels are now dimmer than
+    their neighbours, so text drawn across them looks chipped.
+    """
+    font = ImageFont.load_default()
+    image = Image.new("1", (WIDTH, HEIGHT), 0)
+    draw = ImageDraw.Draw(image)
+    draw.text((0, 0), f"IP: {ip}", font=font, fill=255)
+    for count in range(40):
+        draw.text((0, 16), f"Container: {count}", font=font, fill=255)
+    pixels = image.load()
+    return frozenset((x, y) for x in range(WIDTH) for y in range(HEIGHT) if pixels[x, y])
+
+
+@functools.lru_cache(maxsize=64)
+def place(lines, worn):
+    """Choose where to draw each line so it crosses as few worn pixels as it can.
+
+    Returns one (x, y) per line. Lines may slide sideways and a few pixels up
+    or down, but never overlap each other. With nothing worn this is the plain
+    layout: both lines at the left edge.
+    """
+    if not worn:
+        return tuple((1, y) for y in LINE_Y)
+    options = []
+    for text, home, shifts in zip(lines, LINE_Y, LINE_SHIFTS):
+        base = ink(text, 0, home)
+        if not base:
+            options.append([(0, 0, home + 16, 1, home)])
+            continue
+        width = max(x for x, _ in base) + 1
+        rows = [y for _, y in base]
+        found = []
+        for dy in shifts:
+            for x in range(1, max(2, WIDTH - width)):
+                hits = sum((px + x, py + dy) in worn for px, py in base)
+                # A worn pixel costs far more than distance from the left edge,
+                # which only settles ties and stops text wandering for no gain.
+                found.append((hits * 100 + x, min(rows) + dy, max(rows) + dy, x, home + dy))
+        options.append(found)
+    best = min(
+        ((a[0] + b[0], a, b) for a in options[0] for b in options[1] if a[2] + 1 < b[1]),
+        default=None,
+    )
+    if best is None:
+        return tuple((1, y) for y in LINE_Y)
+    return (best[1][3], best[1][4]), (best[2][3], best[2][4])
+
+
+def render(lines, inverted=False, worn=frozenset()):
+    background, ink_colour = (255, 0) if inverted else (0, 255)
     image = Image.new("1", (WIDTH, HEIGHT), background)
     draw = ImageDraw.Draw(image)
-    for y, text in zip(LINE_Y, lines):
-        draw.text((1, y), fit(draw, text, WIDTH - 2), font=FONT, fill=ink)
+    lines = tuple(fit(draw, text, WIDTH - 2) for text in lines)
+    # On an inverted screen the text is the unlit part, so there is nothing to dodge.
+    spots = place(lines, frozenset() if inverted else worn)
+    for (x, y), text in zip(spots, lines):
+        draw.text((x, y), text, font=FONT, fill=ink_colour)
     return image
 
 
@@ -313,7 +382,8 @@ def run(display, cfg, docker_stats):
         snap = collect(cfg, docker_stats)
         frame = next_frame(time.time(), snap, find_alerts(snap, cfg), cfg)
         if frame != last:
-            display.show(render(*frame))
+            worn = worn_pixels(snap["ip"]) if cfg.dodge_burn_in else frozenset()
+            display.show(render(*frame, worn=worn))
             last = frame
         # Sleep to the next half-slot boundary on the clock, not for a fixed
         # time, so the screens never drift.
@@ -324,10 +394,11 @@ def preview(display, cfg, docker_stats):
     """Show each current alert, then each configured screen, once."""
     snap = collect(cfg, docker_stats)
     alerts = find_alerts(snap, cfg)
+    worn = worn_pixels(snap["ip"]) if cfg.dodge_burn_in else frozenset()
     for i, (headline, detail) in enumerate(alerts):
         display.show(render((f"{i + 1}/{len(alerts)} {headline}", detail), True))
     for name in cfg.screens:
-        display.show(render(SCREENS[name](snap)))
+        display.show(render(SCREENS[name](snap), worn=worn))
 
 
 def main():
