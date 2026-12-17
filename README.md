@@ -46,9 +46,28 @@ change screen at the same moment, including while one of them is showing alerts.
 | `OLED_DISK_PATH`      | `/`                  | Path whose filesystem is measured          |
 | `OLED_I2C_ADDR`       | `0x3C`               | I2C address of the display                 |
 | `OLED_DODGE_BURN_IN`  | `1`                  | `0` turns off burn-in dodging (see below)  |
+| `OLED_SHIFT_MINUTES`  | `10`                 | Minutes between pixel shifts; `0` disables |
+| `OLED_BRIGHTNESS`     | `255`                | Panel brightness, 0 to 255                 |
 
 Inside the container `/` sits on the filesystem that holds Docker's data, which
 on a default Pi install is the root filesystem.
+
+## Avoiding burn-in
+
+An OLED pixel dims a little for every hour it is lit, so no setting stops
+wear altogether; the aim is to keep it even so it never shows as a ghost.
+
+- Screens rotate, and nothing is drawn permanently.
+- Every `OLED_SHIFT_MINUTES` the whole layout moves one step through 48
+  positions (8 across, 6 up and down), a full round every 8 hours at the
+  default. Text strokes are 1 pixel wide, so this spreads their wear over a
+  patch instead of an outline. It follows the clock, so synced Pis move
+  together. Lines that fill the width can only move up and down.
+- `OLED_BRIGHTNESS` lowers the drive current. Wear falls with it, so use the
+  lowest value that is still readable where the Pi sits.
+
+Pixel shifting only runs when burn-in dodging (below) is off, because dodging
+pins each line to a chosen spot. On a new panel set `OLED_DODGE_BURN_IN=0`.
 
 ## Burn-in dodging
 

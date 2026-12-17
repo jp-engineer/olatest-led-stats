@@ -57,6 +57,8 @@ class Config:
         self.ram_warn = float(env.get("OLED_RAM_WARN", "90"))
         self.disk_path = env.get("OLED_DISK_PATH", "/")
         self.dodge_burn_in = env.get("OLED_DODGE_BURN_IN", "1") != "0"
+        self.brightness = int(env.get("OLED_BRIGHTNESS", "255"))
+        self.shift_minutes = float(env.get("OLED_SHIFT_MINUTES", "10"))
 
         unknown = [name for name in self.screens if name not in SCREENS]
         if unknown or not self.screens:
@@ -64,6 +66,8 @@ class Config:
                 f"OLED_SCREENS: unknown or empty screen list {unknown or ''}. "
                 f"Available: {', '.join(SCREENS)}"
             )
+        if not 0 <= self.brightness <= 255:
+            raise SystemExit("OLED_BRIGHTNESS must be between 0 and 255")
         if self.seconds <= 0:
             raise SystemExit("OLED_SCREEN_SECONDS must be greater than 0")
 
@@ -314,13 +318,38 @@ def place(lines, worn):
     return (best[1][3], best[1][4]), (best[2][3], best[2][4])
 
 
-def render(lines, inverted=False, worn=frozenset()):
+# Every position the layout drifts through: 8 across by 6 up and down.
+DRIFT_X = range(0, 8)
+DRIFT_Y = range(-4, 2)
+
+
+def drift_at(now, cfg):
+    """Offset of the whole layout at clock time `now`, as (dx, dy).
+
+    An OLED pixel dims a little for every hour it is lit, so text that always
+    sits in the same place leaves a ghost. Stepping the layout through 48
+    positions spreads that wear over a patch instead of a 1-pixel outline.
+    It follows the clock, so synced Pis move together.
+    """
+    if cfg.shift_minutes <= 0:
+        return 0, 0
+    step = int(now // (cfg.shift_minutes * 60))
+    return DRIFT_X[step % len(DRIFT_X)], DRIFT_Y[(step // len(DRIFT_X)) % len(DRIFT_Y)]
+
+
+def render(lines, inverted=False, worn=frozenset(), drift=(0, 0)):
     background, ink_colour = (255, 0) if inverted else (0, 255)
     image = Image.new("1", (WIDTH, HEIGHT), background)
     draw = ImageDraw.Draw(image)
     lines = tuple(fit(draw, text, WIDTH - 2) for text in lines)
     # On an inverted screen the text is the unlit part, so there is nothing to dodge.
     spots = place(lines, frozenset() if inverted else worn)
+    if not worn:
+        # Long lines have less room to move sideways, so hold them at the edge.
+        spots = tuple(
+            (max(1, min(x + drift[0], WIDTH - 1 - round(draw.textlength(text, font=FONT)))), y + drift[1])
+            for (x, y), text in zip(spots, lines)
+        )
     for (x, y), text in zip(spots, lines):
         draw.text((x, y), text, font=FONT, fill=ink_colour)
     return image
@@ -340,6 +369,7 @@ class OledDisplay:
                 self.oled.rotate(2)
             except AttributeError:
                 self.oled.rotation = 2
+        self.oled.contrast(cfg.brightness)
 
     def show(self, image):
         self.oled.image(image)
@@ -380,11 +410,13 @@ def run(display, cfg, docker_stats):
     last = None
     while True:
         snap = collect(cfg, docker_stats)
-        frame = next_frame(time.time(), snap, find_alerts(snap, cfg), cfg)
-        if frame != last:
+        now = time.time()
+        drift = drift_at(now, cfg)
+        frame = next_frame(now, snap, find_alerts(snap, cfg), cfg)
+        if (frame, drift) != last:
             worn = worn_pixels(snap["ip"]) if cfg.dodge_burn_in else frozenset()
-            display.show(render(*frame, worn=worn))
-            last = frame
+            display.show(render(*frame, worn=worn, drift=drift))
+            last = (frame, drift)
         # Sleep to the next half-slot boundary on the clock, not for a fixed
         # time, so the screens never drift.
         time.sleep(half - time.time() % half + 0.02)

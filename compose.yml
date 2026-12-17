@@ -19,3 +19,6 @@ services:
       # - OLED_TEMP_WARN=75
       # - OLED_DISK_WARN=85
       # - OLED_RAM_WARN=90
+      # New panel: turn dodging off so pixel shifting runs, and dim it a little.
+      # - OLED_DODGE_BURN_IN=0
+      # - OLED_BRIGHTNESS=128
