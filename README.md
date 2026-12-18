@@ -1,8 +1,9 @@
 # OLED stats
 
-Status display for a 128x32 SSD1306 OLED on a Raspberry Pi, run as a container.
+Status display for an SSD1306 OLED on a Raspberry Pi, run as a container.
 It cycles through short two-line screens and interrupts with an inverted alert
-screen when something needs attention.
+screen when something needs attention. Once an hour a train crosses a row of
+displays.
 
 Based on `container.py` from [lareeth/OLED_Stats](https://github.com/lareeth/OLED_Stats),
 itself a fork of [mklements/OLED_Stats](https://github.com/mklements/OLED_Stats).
@@ -33,10 +34,27 @@ Screen changes follow the clock rather than a timer started at boot. Pis with
 the same `OLED_SCREENS` and `OLED_SCREEN_SECONDS`, and clocks synced by NTP,
 change screen at the same moment, including while one of them is showing alerts.
 
+## The train
+
+Every hour, on the hour, the displays named in `OLED_TRAIN_HOSTS` stop showing
+stats for about 20 seconds: a track is laid across all of them, a steam train
+runs from the first display to the last, and the track is lifted again.
+
+Each Pi finds its own hostname in the list to learn which part of the track it
+shows, so the same setting goes on every Pi. A Pi that is not in the list, or
+has the setting empty, never shows the train. Like the screen changes, the
+train follows the clock, so the Pis need clocks synced by NTP.
+
+`OLED_TRAIN_GAP` is the space between two neighbouring displays, in pixels of
+the display (a 128-pixel display is about 22 mm wide, so roughly 6 pixels a
+millimetre). The train takes that long to cross the gap, which is what makes
+it look like one train instead of six.
+
 ## Settings
 
 | Variable              | Default              | Meaning                                    |
 |-----------------------|----------------------|--------------------------------------------|
+| `OLED_SIZE_PRESET`    | `1`                  | Display size: `1` is 128x32                |
 | `OLED_ROTATION`       | `1`                  | `2` rotates the display 180 degrees        |
 | `OLED_SCREEN_SECONDS` | `8`                  | Seconds per screen                         |
 | `OLED_SCREENS`        | `host,docker,system` | Screens to show, in order                  |
@@ -45,39 +63,13 @@ change screen at the same moment, including while one of them is showing alerts.
 | `OLED_RAM_WARN`       | `90`                 | Alert at this RAM usage (%)                |
 | `OLED_DISK_PATH`      | `/`                  | Path whose filesystem is measured          |
 | `OLED_I2C_ADDR`       | `0x3C`               | I2C address of the display                 |
-| `OLED_DODGE_BURN_IN`  | `1`                  | `0` turns off burn-in dodging (see below)  |
-| `OLED_SHIFT_MINUTES`  | `10`                 | Minutes between pixel shifts; `0` disables |
 | `OLED_BRIGHTNESS`     | `255`                | Panel brightness, 0 to 255                 |
+| `OLED_TRAIN_HOSTS`    | empty                | Hostnames the train crosses, left to right |
+| `OLED_TRAIN_GAP`      | `32`                 | Pixels between neighbouring displays       |
+| `OLED_TRAIN_MINUTES`  | `60`                 | Minutes between trains                     |
 
 Inside the container `/` sits on the filesystem that holds Docker's data, which
 on a default Pi install is the root filesystem.
-
-## Avoiding burn-in
-
-An OLED pixel dims a little for every hour it is lit, so no setting stops
-wear altogether; the aim is to keep it even so it never shows as a ghost.
-
-- Screens rotate, and nothing is drawn permanently.
-- Every `OLED_SHIFT_MINUTES` the whole layout moves one step through 48
-  positions (8 across, 6 up and down), a full round every 8 hours at the
-  default. Text strokes are 1 pixel wide, so this spreads their wear over a
-  patch instead of an outline. It follows the clock, so synced Pis move
-  together. Lines that fill the width can only move up and down.
-- `OLED_BRIGHTNESS` lowers the drive current. Wear falls with it, so use the
-  lowest value that is still readable where the Pi sits.
-
-Pixel shifting only runs when burn-in dodging (below) is off, because dodging
-pins each line to a chosen spot. On a new panel set `OLED_DODGE_BURN_IN=0`.
-
-## Burn-in dodging
-
-These panels spent months showing `IP: <address>` and `Container: <count>` in
-the same place, which wore those pixels out: they are dimmer now, so text
-drawn across them looks like it has pixels missing. Each line is therefore
-moved sideways, and a few pixels up or down, to wherever it crosses the fewest
-worn pixels. That is why lines do not all start at the left edge. Inverted
-alert screens are left alone. Set `OLED_DODGE_BURN_IN=0` on a panel that never
-ran the old display.
 
 ## Run
 

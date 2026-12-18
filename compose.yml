@@ -13,12 +13,13 @@ services:
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
     environment:
+      - OLED_SIZE_PRESET=1
       - OLED_ROTATION=2
       # - OLED_SCREEN_SECONDS=8
       # - OLED_SCREENS=host,docker,system,uptime
       # - OLED_TEMP_WARN=75
       # - OLED_DISK_WARN=85
       # - OLED_RAM_WARN=90
-      # New panel: turn dodging off so pixel shifting runs, and dim it a little.
-      # - OLED_DODGE_BURN_IN=0
-      # - OLED_BRIGHTNESS=128
+      # Hourly train across a row of displays, hostnames from left to right:
+      # - OLED_TRAIN_HOSTS=pi-a,pi-b,pi-c
+      # - OLED_TRAIN_GAP=32

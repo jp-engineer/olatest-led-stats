@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Multi-screen status display for a 128x32 SSD1306 OLED on a Raspberry Pi.
+"""Multi-screen status display for an SSD1306 OLED on a Raspberry Pi.
 
 Cycles through a few two-line screens. When something needs attention
 (unhealthy container, under-voltage, high temperature, full disk, high RAM)
@@ -8,12 +8,14 @@ an inverted alert screen takes the first half of each screen's time.
 Screen changes follow the clock, so several Pis with the same settings and
 synced clocks change screen together.
 
+Once an hour a train crosses every display in a row of Pis, one after another.
+
 Configuration is by environment variable; see README.md.
 """
 
 import argparse
-import functools
 import glob
+import math
 import os
 import signal
 import socket
@@ -23,10 +25,11 @@ import time
 import psutil
 from PIL import Image, ImageDraw, ImageFont
 
-WIDTH, HEIGHT = 128, 32
-LINE_Y = (0, 16)
-# How far each line may move up or down to dodge worn pixels (see place()).
-LINE_SHIFTS = (range(-4, 4), range(-3, 2))
+# Display sizes this script knows how to lay out, chosen with OLED_SIZE_PRESET.
+# line_y is where each line of text starts.
+SIZE_PRESETS = {
+    1: {"width": 128, "height": 32, "line_y": (0, 16)},
+}
 
 # Bits of the Raspberry Pi firmware "throttled" value that describe right now
 # (the upper bits only say that it happened at some point since boot).
@@ -44,6 +47,16 @@ THROTTLE_FLAGS = (
 
 class Config:
     def __init__(self, env):
+        preset = env.get("OLED_SIZE_PRESET", "1")
+        if not preset.isdigit() or int(preset) not in SIZE_PRESETS:
+            raise SystemExit(
+                f"OLED_SIZE_PRESET: unknown preset {preset!r}. "
+                f"Available: {', '.join(map(str, SIZE_PRESETS))}"
+            )
+        self.size_preset = int(preset)
+        self.width = SIZE_PRESETS[self.size_preset]["width"]
+        self.height = SIZE_PRESETS[self.size_preset]["height"]
+        self.line_y = SIZE_PRESETS[self.size_preset]["line_y"]
         self.rotation = int(env.get("OLED_ROTATION", "1"))
         self.i2c_addr = int(env.get("OLED_I2C_ADDR", "0x3C"), 0)
         self.seconds = float(env.get("OLED_SCREEN_SECONDS", "8"))
@@ -56,9 +69,13 @@ class Config:
         self.disk_warn = float(env.get("OLED_DISK_WARN", "85"))
         self.ram_warn = float(env.get("OLED_RAM_WARN", "90"))
         self.disk_path = env.get("OLED_DISK_PATH", "/")
-        self.dodge_burn_in = env.get("OLED_DODGE_BURN_IN", "1") != "0"
         self.brightness = int(env.get("OLED_BRIGHTNESS", "255"))
-        self.shift_minutes = float(env.get("OLED_SHIFT_MINUTES", "10"))
+        # The displays the train crosses, as hostnames from left to right.
+        self.train_hosts = [
+            name.strip() for name in env.get("OLED_TRAIN_HOSTS", "").split(",") if name.strip()
+        ]
+        self.train_minutes = float(env.get("OLED_TRAIN_MINUTES", "60"))
+        self.train_gap = int(env.get("OLED_TRAIN_GAP", "32"))
 
         unknown = [name for name in self.screens if name not in SCREENS]
         if unknown or not self.screens:
@@ -68,6 +85,8 @@ class Config:
             )
         if not 0 <= self.brightness <= 255:
             raise SystemExit("OLED_BRIGHTNESS must be between 0 and 255")
+        if self.train_minutes < 1 or self.train_gap < 0:
+            raise SystemExit("OLED_TRAIN_MINUTES must be 1 or more and OLED_TRAIN_GAP 0 or more")
         if self.seconds <= 0:
             raise SystemExit("OLED_SCREEN_SECONDS must be greater than 0")
 
@@ -256,103 +275,161 @@ def fit(draw, text, max_width):
     return text
 
 
-def ink(text, x, y):
-    """Set of (x, y) pixels lit by drawing `text` at that position."""
-    image = Image.new("1", (WIDTH, HEIGHT), 0)
-    ImageDraw.Draw(image).text((x, y), text, font=FONT, fill=255)
-    pixels = image.load()
-    left, top, right, bottom = image.getbbox() or (0, 0, 0, 0)
-    return {(px, py) for px in range(left, right) for py in range(top, bottom) if pixels[px, py]}
-
-
-@functools.lru_cache(maxsize=8)
-def worn_pixels(ip):
-    """Pixels the earlier version of this display kept lit, and so wore out.
-
-    It showed "IP: <address>" and "Container: <count>" in Pillow's default
-    font, in the same place, for months. Those pixels are now dimmer than
-    their neighbours, so text drawn across them looks chipped.
-    """
-    font = ImageFont.load_default()
-    image = Image.new("1", (WIDTH, HEIGHT), 0)
+def render(lines, cfg, inverted=False):
+    background, ink = (255, 0) if inverted else (0, 255)
+    image = Image.new("1", (cfg.width, cfg.height), background)
     draw = ImageDraw.Draw(image)
-    draw.text((0, 0), f"IP: {ip}", font=font, fill=255)
-    for count in range(40):
-        draw.text((0, 16), f"Container: {count}", font=font, fill=255)
-    pixels = image.load()
-    return frozenset((x, y) for x in range(WIDTH) for y in range(HEIGHT) if pixels[x, y])
-
-
-@functools.lru_cache(maxsize=64)
-def place(lines, worn):
-    """Choose where to draw each line so it crosses as few worn pixels as it can.
-
-    Returns one (x, y) per line. Lines may slide sideways and a few pixels up
-    or down, but never overlap each other. With nothing worn this is the plain
-    layout: both lines at the left edge.
-    """
-    if not worn:
-        return tuple((1, y) for y in LINE_Y)
-    options = []
-    for text, home, shifts in zip(lines, LINE_Y, LINE_SHIFTS):
-        base = ink(text, 0, home)
-        if not base:
-            options.append([(0, 0, home + 16, 1, home)])
-            continue
-        width = max(x for x, _ in base) + 1
-        rows = [y for _, y in base]
-        found = []
-        for dy in shifts:
-            for x in range(1, max(2, WIDTH - width)):
-                hits = sum((px + x, py + dy) in worn for px, py in base)
-                # A worn pixel costs far more than distance from the left edge,
-                # which only settles ties and stops text wandering for no gain.
-                found.append((hits * 100 + x, min(rows) + dy, max(rows) + dy, x, home + dy))
-        options.append(found)
-    best = min(
-        ((a[0] + b[0], a, b) for a in options[0] for b in options[1] if a[2] + 1 < b[1]),
-        default=None,
-    )
-    if best is None:
-        return tuple((1, y) for y in LINE_Y)
-    return (best[1][3], best[1][4]), (best[2][3], best[2][4])
-
-
-# Every position the layout drifts through: 8 across by 6 up and down.
-DRIFT_X = range(0, 8)
-DRIFT_Y = range(-4, 2)
-
-
-def drift_at(now, cfg):
-    """Offset of the whole layout at clock time `now`, as (dx, dy).
-
-    An OLED pixel dims a little for every hour it is lit, so text that always
-    sits in the same place leaves a ghost. Stepping the layout through 48
-    positions spreads that wear over a patch instead of a 1-pixel outline.
-    It follows the clock, so synced Pis move together.
-    """
-    if cfg.shift_minutes <= 0:
-        return 0, 0
-    step = int(now // (cfg.shift_minutes * 60))
-    return DRIFT_X[step % len(DRIFT_X)], DRIFT_Y[(step // len(DRIFT_X)) % len(DRIFT_Y)]
-
-
-def render(lines, inverted=False, worn=frozenset(), drift=(0, 0)):
-    background, ink_colour = (255, 0) if inverted else (0, 255)
-    image = Image.new("1", (WIDTH, HEIGHT), background)
-    draw = ImageDraw.Draw(image)
-    lines = tuple(fit(draw, text, WIDTH - 2) for text in lines)
-    # On an inverted screen the text is the unlit part, so there is nothing to dodge.
-    spots = place(lines, frozenset() if inverted else worn)
-    if not worn:
-        # Long lines have less room to move sideways, so hold them at the edge.
-        spots = tuple(
-            (max(1, min(x + drift[0], WIDTH - 1 - round(draw.textlength(text, font=FONT)))), y + drift[1])
-            for (x, y), text in zip(spots, lines)
-        )
-    for (x, y), text in zip(spots, lines):
-        draw.text((x, y), text, font=FONT, fill=ink_colour)
+    for y, text in zip(cfg.line_y, lines):
+        draw.text((1, y), fit(draw, text, cfg.width - 2), font=FONT, fill=ink)
     return image
+
+
+# --------------------------------------------------------------------------
+# The train
+# --------------------------------------------------------------------------
+
+LOCO_LENGTH = 38
+CARRIAGE_LENGTH = 30
+COUPLING = 2
+CARRIAGES = 3
+TRAIN_LENGTH = LOCO_LENGTH + CARRIAGES * (CARRIAGE_LENGTH + COUPLING)
+CHIMNEY_X = 26  # Chimney centre, measured from the back of the locomotive.
+
+TRAIN_SPEED = 60    # Pixels a second.
+TRACK_SECONDS = 1.5  # Time for the track to be laid, and later lifted.
+TRAIN_WAIT = 0.5    # Pause on the finished track before the train appears.
+SMOKE_SECONDS = 1.5  # How long a puff of smoke lasts.
+SMOKE_EVERY = 16    # Pixels travelled between puffs.
+FRAME_SECONDS = 1 / 15
+
+HEART = ("## ##", "#####", "#####", " ### ", "  #  ")
+
+
+class Train:
+    """An hourly train that crosses a row of displays.
+
+    All the displays are treated as windows onto one long strip of track, with
+    `gap` unseen pixels between neighbours. Where the train is on that strip
+    depends only on the clock, so each Pi draws its own window and the train
+    appears to run from one display to the next.
+    """
+
+    def __init__(self, cfg, hostname):
+        self.width, self.height = cfg.width, cfg.height
+        self.period = cfg.train_minutes * 60
+        self.index = cfg.train_hosts.index(hostname) if hostname in cfg.train_hosts else None
+        pitch = self.width + cfg.train_gap
+        self.left = (self.index or 0) * pitch
+        self.strip = max(len(cfg.train_hosts), 1) * pitch - cfg.train_gap
+        # The front starts just off the left end and the run ends once the
+        # back, and the last of the smoke, has left the right end.
+        self.run_start = TRACK_SECONDS + TRAIN_WAIT
+        self.run_end = self.run_start + (self.strip + TRAIN_LENGTH) / TRAIN_SPEED + SMOKE_SECONDS
+        self.duration = self.run_end + TRACK_SECONDS
+
+    def seconds_in(self, now):
+        """Seconds since this period's show began, or None when it is over."""
+        if self.index is None:
+            return None
+        t = now % self.period
+        return t if t < self.duration else None
+
+    def seconds_until(self, now):
+        if self.index is None:
+            return math.inf
+        return self.period - now % self.period
+
+    def render(self, t):
+        image = Image.new("1", (self.width, self.height), 0)
+        draw = ImageDraw.Draw(image)
+        base = self.height - 32  # The train is drawn 32 pixels tall, at the bottom.
+        self._track(draw, t, base)
+        front = (t - self.run_start) * TRAIN_SPEED  # Position on the strip.
+        if front > 0:
+            self._smoke(draw, front, base)
+            back = front - TRAIN_LENGTH - self.left  # Now in this display's pixels.
+            for i in range(CARRIAGES):
+                x = back + i * (CARRIAGE_LENGTH + COUPLING)
+                self._carriage(draw, round(x), base, heart=i == 0)
+            self._loco(draw, round(front - LOCO_LENGTH - self.left), base, front)
+        return image
+
+    def _track(self, draw, t, base):
+        """Rail and sleepers, laid left to right along the whole strip, then lifted."""
+        laid = self.strip * min(t / TRACK_SECONDS, 1)
+        lifted = self.strip * max((t - self.run_end) / TRACK_SECONDS, 0)
+        start = max(0, math.ceil(lifted - self.left))
+        end = min(self.width, math.ceil(laid - self.left))
+        if end <= start:
+            return
+        draw.line((start, base + 29, end - 1, base + 29), fill=255)
+        for x in range(start, end):
+            if (x + self.left) % 8 < 2:
+                draw.line((x, base + 30, x, base + 31), fill=255)
+
+    def _smoke(self, draw, front, base):
+        """Puffs stay where the chimney let them go, rising and growing."""
+        chimney = front - LOCO_LENGTH + CHIMNEY_X
+        newest = int(chimney // SMOKE_EVERY)
+        for n in range(newest, -1, -1):
+            age = (chimney - n * SMOKE_EVERY) / TRAIN_SPEED
+            if age > SMOKE_SECONDS or n * SMOKE_EVERY > self.strip:
+                break
+            x = round(n * SMOKE_EVERY - self.left - 3 * age)
+            y = round(base + 3 - 4 * age / SMOKE_SECONDS)
+            if n % 3 == 0:
+                # Every third puff is a heart.
+                for row, line in enumerate(HEART):
+                    for col, mark in enumerate(line):
+                        if mark == "#":
+                            draw.point((x - 2 + col, y - 1 + row), fill=255)
+            else:
+                r = 1 + round(1.5 * age / SMOKE_SECONDS)
+                draw.ellipse((x - r, y + 1 - r, x + r, y + 1 + r), outline=255)
+
+    def _carriage(self, draw, x, base, heart=False):
+        if x > self.width or x + CARRIAGE_LENGTH + COUPLING < 0:
+            return
+        y = base
+        draw.rectangle((x, y + 10, x + 29, y + 24), fill=0, outline=255)
+        draw.line((x + 1, y + 9, x + 28, y + 9), fill=255)  # Roof.
+        draw.line((x + 30, y + 22, x + 31, y + 22), fill=255)  # Coupling.
+        if heart:
+            for row, line in enumerate(HEART):
+                for col, mark in enumerate(line):
+                    if mark == "#":
+                        draw.rectangle(
+                            (x + 10 + col * 2, y + 12 + row * 2, x + 11 + col * 2, y + 13 + row * 2),
+                            fill=255,
+                        )
+        else:
+            for window in range(3):
+                left = x + 3 + window * 9
+                draw.rectangle((left, y + 13, left + 5, y + 18), outline=255)
+        for cx in (x + 6, x + 23):
+            draw.ellipse((cx - 2, y + 24, cx + 2, y + 28), fill=255)
+
+    def _loco(self, draw, x, base, travelled):
+        if x > self.width or x + LOCO_LENGTH < 0:
+            return
+        y = base
+        draw.rectangle((x + 12, y + 12, x + 32, y + 21), fill=0, outline=255)  # Boiler.
+        draw.rectangle((x, y + 6, x + 12, y + 21), fill=0, outline=255)  # Cab.
+        draw.line((x - 1, y + 5, x + 14, y + 5), fill=255)  # Cab roof.
+        draw.rectangle((x + 3, y + 9, x + 8, y + 14), outline=255)  # Cab window.
+        draw.rectangle((x + 25, y + 6, x + 27, y + 11), fill=255)  # Chimney.
+        draw.line((x + 24, y + 5, x + 28, y + 5), fill=255)
+        draw.pieslice((x + 16, y + 9, x + 21, y + 15), 180, 360, fill=255)  # Dome.
+        draw.line((x, y + 22, x + 34, y + 22), fill=255)  # Footplate.
+        draw.polygon(((x + 33, y + 22), (x + 37, y + 28), (x + 33, y + 28)), outline=255)
+        # A wheel that rolls without slipping turns travelled / radius radians;
+        # the connecting rod joins a pin on each driving wheel.
+        a = travelled / 4
+        pin_x, pin_y = round(2 * math.cos(a)), round(2 * math.sin(a))
+        for cx in (x + 7, x + 19):
+            draw.ellipse((cx - 4, y + 20, cx + 4, y + 28), fill=0, outline=255)
+        draw.line((x + 7 + pin_x, y + 24 + pin_y, x + 19 + pin_x, y + 24 + pin_y), fill=255)
+        draw.ellipse((x + 27, y + 24, x + 31, y + 28), fill=255)
 
 
 class OledDisplay:
@@ -362,7 +439,7 @@ class OledDisplay:
         import board
 
         self.oled = adafruit_ssd1306.SSD1306_I2C(
-            WIDTH, HEIGHT, board.I2C(), addr=cfg.i2c_addr, reset=None
+            cfg.width, cfg.height, board.I2C(), addr=cfg.i2c_addr, reset=None
         )
         if cfg.rotation == 2:
             try:
@@ -394,7 +471,7 @@ class PreviewDisplay:
     def show(self, image):
         self.count += 1
         path = os.path.join(self.folder, f"frame_{self.count:02d}.png")
-        image.resize((WIDTH * 4, HEIGHT * 4), Image.NEAREST).save(path)
+        image.resize((image.width * 4, image.height * 4), Image.NEAREST).save(path)
         print(f"wrote {path}")
 
     def clear(self):
@@ -407,30 +484,38 @@ class PreviewDisplay:
 
 def run(display, cfg, docker_stats):
     half = cfg.seconds / 2
+    train = Train(cfg, socket.gethostname())
     last = None
     while True:
+        t = train.seconds_in(time.time())
+        if t is not None:
+            # No stats are read while the train is running, so nothing slow
+            # can hold up the animation.
+            display.show(train.render(t))
+            last = None
+            # A little past the tick, so a wake-up just short of it cannot draw twice.
+            time.sleep(FRAME_SECONDS - time.time() % FRAME_SECONDS + 0.002)
+            continue
         snap = collect(cfg, docker_stats)
         now = time.time()
-        drift = drift_at(now, cfg)
         frame = next_frame(now, snap, find_alerts(snap, cfg), cfg)
-        if (frame, drift) != last:
-            worn = worn_pixels(snap["ip"]) if cfg.dodge_burn_in else frozenset()
-            display.show(render(*frame, worn=worn, drift=drift))
-            last = (frame, drift)
+        if frame != last:
+            display.show(render(frame[0], cfg, frame[1]))
+            last = frame
         # Sleep to the next half-slot boundary on the clock, not for a fixed
-        # time, so the screens never drift.
-        time.sleep(half - time.time() % half + 0.02)
+        # time, so the screens never drift. Wake early if the train is due.
+        now = time.time()
+        time.sleep(min(half - now % half + 0.02, train.seconds_until(now)))
 
 
 def preview(display, cfg, docker_stats):
     """Show each current alert, then each configured screen, once."""
     snap = collect(cfg, docker_stats)
     alerts = find_alerts(snap, cfg)
-    worn = worn_pixels(snap["ip"]) if cfg.dodge_burn_in else frozenset()
     for i, (headline, detail) in enumerate(alerts):
-        display.show(render((f"{i + 1}/{len(alerts)} {headline}", detail), True))
+        display.show(render((f"{i + 1}/{len(alerts)} {headline}", detail), cfg, True))
     for name in cfg.screens:
-        display.show(render(SCREENS[name](snap), worn=worn))
+        display.show(render(SCREENS[name](snap), cfg))
 
 
 def main():
